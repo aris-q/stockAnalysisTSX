@@ -29,6 +29,30 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 
+try:  # faster JSON reading when installed (pip install orjson)
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+_FILE_CACHE = {}  # path -> ((mtime, size), parsed); checks only read, never change
+
+
+def _read_json(path):
+    st = os.stat(path)
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _FILE_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        data = _orjson.loads(raw) if _orjson else json.loads(raw)
+    except Exception:
+        data = json.loads(raw)
+    _FILE_CACHE[path] = (key, data)
+    return data
+
+
 class _Ctx:
     def __init__(self, root, now, holidays, early_closes):
         self.root, self.now = root, now
@@ -38,8 +62,7 @@ class _Ctx:
         path = os.path.join(self.root, "output", name)
         if not os.path.exists(path):
             return None
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        return _read_json(path)
 
     def db(self):
         """The archive, read-only; None until it holds daily snapshots."""

@@ -8,3 +8,4 @@ lxml==6.1.1
 python-dotenv==1.2.2
 pytz==2026.2
 tzdata==2026.2
+orjson==3.13.0

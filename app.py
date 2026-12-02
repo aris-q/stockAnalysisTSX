@@ -199,10 +199,25 @@ TZ = ZoneInfo("America/Toronto")
 def ts():
     return datetime.now(TZ).strftime("%Y-%m-%d %H:%M %Z")
 
+try:  # about twice as fast to read; optional (pip install orjson)
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
 def load_json(path, default):
     try:
-        with open(path, "r") as f:
-            return json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return default
+    if _orjson is not None:
+        try:
+            return _orjson.loads(raw)
+        except Exception:
+            pass  # e.g. a NaN written by another tool: the standard reader accepts it
+    try:
+        return json.loads(raw)
     except Exception:
         return default
 
