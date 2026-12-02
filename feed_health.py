@@ -175,6 +175,20 @@ def _universe(c):
     return _r("ok", f"{total} stocks, all {n} sources normal", days[0], n, n)
 
 
+def _usual_loaded(c, feed, last=10):
+    """Median items loaded by a feed's recent successful loads, or None."""
+    path = os.path.join(c.root, "archive", "history.db")
+    if not os.path.exists(path):
+        return None
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'feed_loads'").fetchone():
+            return None
+        vals = [r[0] for r in db.execute("SELECT loaded FROM feed_loads WHERE feed = ? AND status != 'bad' "
+                                         "AND loaded IS NOT NULL AND at < ? ORDER BY at DESC LIMIT ?",
+                                         (feed, c.now.strftime("%Y-%m-%d"), last))]
+    return statistics.median(vals) if len(vals) >= 3 else None
+
+
 def _dream(c):
     d = c.load("dream.json")
     if not d:
@@ -184,8 +198,13 @@ def _dream(c):
         return _missed(d.get("scannedAt"), want)
     n, lost = len(d.get("candidates") or []), d.get("lastScanTroubleTickers") or []
     rest = (d.get("scannedAt"), n, n + len(lost), lost)
-    if n < 400 or len(lost) > (n + len(lost)) * 0.1:
-        return _r("bad", f"{n} stocks scanned, {len(lost)} failed", *rest)
+    # Compared with this app's own recent scans: the US scan has ~700 stocks,
+    # the TSX scan ~225 (a fixed 400 marked every TSX scan as failed).
+    usual = _usual_loaded(c, "dream")
+    small = n < usual * 0.7 if usual else n < 100
+    if small or len(lost) > (n + len(lost)) * 0.1:
+        why = f" (usually {usual:g})" if small and usual else ""
+        return _r("bad", f"{n} stocks scanned{why}, {len(lost)} failed", *rest)
     return _r("ok", f"{n} stocks scanned, {len(lost)} failed", *rest)
 
 
