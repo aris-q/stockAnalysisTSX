@@ -221,3 +221,6 @@ output/options/
 watchlist.json
 watchlist.json.auto
 watchlist.json.tmp
+
+# Data-feed load history (DATA CHECK tab), local only
+archive/

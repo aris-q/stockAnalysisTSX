@@ -1,5 +1,6 @@
 from flask import Flask, render_template, request, redirect, jsonify, make_response
 import json, os, logging, threading, time, hashlib, statistics, re
+import feed_health
 from config import WATCHLIST, OUTPUT_PATH, NEWS_PATH, WATCHLIST_PATH, TRADES_AI_PATH, TRADE_AI_CANDIDATES_PATH, REDDIT_BUZZ_PATH, REDDIT_HISTORY_PATH, REDDIT_STATS_PATH
 try:
     from config import FRED_API_KEY, NEWSAPI_KEY, MACRO_PATH
@@ -424,13 +425,24 @@ def run_news_refresh(trigger="manual", gemini=True):
                     "current": 0, "total": total, "current_ticker": ""}
     log.info(f"=== News Refresh Started [{trigger}]: {total} tickers ===")
     try:
+        import fetcher as _fetcher
         news_db = load_json(NEWS_PATH, {})
         with_news = 0
+        _fetcher.NEWS_LAST_ERROR["feed"] = None
         for i, t in enumerate(tickers, 1):
+            _fetcher.NEWS_SOURCE.pop(t, None)
             fetch_status.update({"current": i, "current_ticker": t, "message": f"News: {i} of {total} — {t}"})
             _refresh_ticker_news_if_stale(t, news_db, max_age_hours=-1)  # -1 forces a refresh
             with_news += bool(news_db.get(t, {}).get("articles"))
         save_json(NEWS_PATH, news_db)
+        # What this run actually fetched: with_news also counts articles kept
+        # from earlier days, so it can't show that a feed has died.
+        src = [_fetcher.NEWS_SOURCE.get(t, "none") for t in tickers]
+        save_json("output/news_feed_status.json", {
+            "at": ts(), "tickers": total, "withArticles": total - src.count("none"),
+            "fromFeed": src.count("feed"), "fromSearch": src.count("search"),
+            "failed": [t for t, x in zip(tickers, src) if x == "none"],
+            "lastError": _fetcher.NEWS_LAST_ERROR["feed"]})
         try:
             _scan_news_warnings(list(load_trades_ai().get("holdings", {})), news_db)
         except Exception as e:
@@ -449,6 +461,7 @@ def run_news_refresh(trigger="manual", gemini=True):
             msg += " · " + why
         fetch_status = {"running": False, "message": msg, "operation": None, "current": total, "total": total, "current_ticker": ""}
         log.info(f"=== News Refresh Complete [{trigger}]: {msg} ===")
+        _check_feeds()
     except Exception as e:
         log.error(f"News refresh FAIL: {e}")
         fetch_status = {"running": False, "message": f"News refresh FAIL: {e}", "operation": None}
@@ -5998,8 +6011,52 @@ def _sched_dream_scan():
 def _clear_reset_pending():
     save_json(RESET_PENDING_PATH, {"status": "none"})
 
+def _check_feeds(save=True):
+    """Feed health for the DATA CHECK tab (see feed_health.py). The TSX app
+    has no alert system, so this records load history only. Never raises."""
+    try:
+        cfg = load_scheduler_config()
+        now = datetime.now(TZ).replace(tzinfo=None)
+        results = feed_health.check(".", now, cfg.get("marketHolidays", []), cfg.get("earlyCloseDates", []),
+                                    skip=feed_health.TSX_SKIP)
+        if save:
+            try:
+                feed_health.record(results, now)
+            except Exception as e:
+                log.error(f"[Feeds] record FAIL: {e}")
+        bad = [r["label"] for r in results if r["status"] in ("bad", "backup")]
+        if bad and save:
+            log.warning(f"[Feeds] not working or on backup: {', '.join(bad)}")
+        return results
+    except Exception as e:
+        log.error(f"[Feeds] check FAIL: {e}")
+        return [{"id": "feeds", "label": "Feed checker", "what": "", "status": "bad", "detail": str(e),
+                 "at": None, "loaded": None, "total": None, "failed": []}]
+
+
+@app.route("/feeds/check", methods=["POST"])
+def feeds_check_now():
+    return jsonify({"feeds": _check_feeds()})
+
+
+@app.route("/feeds/stats")
+def feeds_stats():
+    """DATA CHECK tab: current status plus load history per feed."""
+    now = datetime.now(TZ).replace(tzinfo=None)
+    return jsonify({"checkedAt": now.strftime("%Y-%m-%d %H:%M"), "feeds": feed_health.stats(
+        _check_feeds(save=False), now, holidays=load_scheduler_config().get("marketHolidays", []))})
+
+
 def _sched_run_steps(job_name, steps):
     """Run pipeline steps sequentially; one scheduled job at a time."""
+    try:
+        _sched_run_steps_locked(job_name, steps)
+    finally:
+        if job_name != "sellCheck":  # every 5 minutes
+            _check_feeds()
+
+
+def _sched_run_steps_locked(job_name, steps):
     with _sched_job_lock:
         for label, fn in steps:
             if not _sched_wait_idle():
@@ -6230,6 +6287,14 @@ if _startup_holdings:
 _startup_thread = threading.Thread(target=run_price_refresh, args=("startup",), daemon=True)
 _startup_thread.start()
 log.info("=== Startup price refresh triggered ===")
+
+
+def _startup_feed_check():
+    time.sleep(60)  # let the startup price refresh finish
+    _check_feeds()
+
+
+threading.Thread(target=_startup_feed_check, daemon=True).start()
 
 log.info("=== Stock.AI started ===")
 

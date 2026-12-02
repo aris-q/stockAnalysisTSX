@@ -1,0 +1,173 @@
+<script>
+  {%- raw %}
+// ── DATA CHECK ───────────────────────────────────────────────────────────
+// Did each data feed load, and what failed? Status comes from the stored
+// data (feed_health.py), not from whether a job said "ok".
+let dataCheckLoaded = false;
+let dataCheckTimer = null;
+const dataCheckOpen = new Set();  // feed ids whose details are expanded
+
+const DC_STATUS = {
+  ok:      {icon: '✅', text: 'WORKING', color: 'var(--up)',    tint: 'rgba(74,222,128,0.12)'},
+  backup:  {icon: '⚠',  text: 'BACKUP',  color: 'var(--warn)',  tint: 'rgba(251,191,36,0.12)'},
+  bad:     {icon: '❌', text: 'FAILED',  color: 'var(--down)',  tint: 'rgba(248,113,113,0.12)'},
+  unknown: {icon: '–',  text: 'NO DATA', color: 'var(--muted)', tint: 'var(--surface2)'},
+};
+
+function _dcEsc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+function _dcStatus(s) { return DC_STATUS[s] || DC_STATUS.unknown; }
+function _dcBadge(s) {
+  const d = _dcStatus(s);
+  return `<span style="padding:3px 10px;border-radius:6px;border:1px solid ${d.color};background:${d.tint};color:${d.color};font-weight:700;font-size:15px;white-space:nowrap">${d.icon} ${d.text}</span>`;
+}
+function _dcCount(r) {
+  if (r.loaded == null) return '—';
+  return r.total == null ? String(r.loaded) : r.loaded + ' / ' + r.total;
+}
+function _dcRate(x) {
+  if (!x || !x.loads) return '<span style="color:var(--muted)">—</span>';
+  const pct = Math.round(x.ok / x.loads * 100);
+  const color = pct >= 95 ? 'var(--up)' : (pct >= 70 ? 'var(--warn)' : 'var(--down)');
+  return `<span style="color:${color}">${pct}%</span> <span style="color:var(--muted);font-size:15px">${x.ok}/${x.loads}</span>`;
+}
+function _dcStrip(strip) {
+  return `<div style="display:flex;gap:2px;align-items:center">${strip.map(d => {
+    const color = d.status ? _dcStatus(d.status).color : 'var(--surface2)';
+    const tip = d.status ? `${d.day}: ${d.loads} load${d.loads === 1 ? '' : 's'}, ${d.failures} failed. ${d.detail || ''}` : `${d.day}: no record`;
+    return `<span title="${_dcEsc(tip)}" style="width:7px;height:20px;border-radius:2px;background:${color};${d.status ? '' : 'border:1px solid var(--border);box-sizing:border-box;'}"></span>`;
+  }).join('')}</div>`;
+}
+
+async function loadDataCheck(force) {
+  if (dataCheckLoaded && !force) return;
+  const el = document.getElementById('dataCheckContent');
+  if (!el) return;
+  if (!dataCheckLoaded) el.innerHTML = '<div class="loading">Loading data checks...</div>';
+  try {
+    const res = await fetch('/feeds/stats?t=' + Date.now(), {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    el.innerHTML = renderDataCheck(await res.json());
+    dataCheckLoaded = true;
+    startDataCheckRefresh();
+  } catch (e) {
+    el.innerHTML = '<span style="color:var(--down)">❌ Failed to load the data checks: ' + _dcEsc(e.message) + '</span>';
+    dataCheckLoaded = false;
+    console.error('[DataCheck] load FAIL:', e);
+  }
+}
+
+function startDataCheckRefresh() {
+  if (dataCheckTimer) return;
+  dataCheckTimer = setInterval(() => {
+    const panel = document.getElementById('tab-datacheck');
+    if (panel && panel.classList.contains('active')) loadDataCheck(true);
+  }, 60000);
+}
+
+async function recheckData(btn) {
+  btn.disabled = true;
+  const note = document.getElementById('dataCheckNote');
+  try {
+    const res = await fetch('/feeds/check', {method: 'POST'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await loadDataCheck(true);
+    const done = document.getElementById('dataCheckNote');
+    if (done) done.textContent = 'Checked just now.';
+  } catch (e) {
+    if (note) note.textContent = 'Check failed: ' + e.message;
+    console.error('[DataCheck] recheck FAIL:', e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function toggleDataCheck(id) {
+  const body = document.getElementById('dc-' + id);
+  const arrow = document.getElementById('dc-arrow-' + id);
+  if (!body) return;
+  const open = body.style.display === 'none';
+  body.style.display = open ? 'table-row' : 'none';
+  if (arrow) arrow.textContent = open ? '▾' : '▸';
+  if (open) dataCheckOpen.add(id); else dataCheckOpen.delete(id);
+}
+
+function _dcDetails(f) {
+  const label = t => `<div style="font-size:15px;letter-spacing:1px;color:var(--accent);margin:10px 0 4px">${t}</div>`;
+  const failed = f.failed || [];
+  const shown = failed.slice(0, 15), more = failed.slice(15);
+  const chip = x => `<span style="display:inline-block;padding:2px 8px;margin:2px;border-radius:6px;border:1px solid var(--down);background:rgba(248,113,113,0.12);font-size:15px">${_dcEsc(x)}</span>`;
+  const failHtml = failed.length
+    ? shown.map(chip).join('') + (more.length ? `<details style="margin-top:4px"><summary style="cursor:pointer;font-size:15px">${more.length} more</summary>${more.map(chip).join('')}</details>` : '')
+    : '<span style="font-size:16px">None in the latest load.</span>';
+  const runRow = x => {
+    const d = _dcStatus(x.status);
+    return `<tr><td style="text-align:left;white-space:nowrap">${_dcEsc(x.at)}</td>
+      <td style="text-align:left;color:${d.color};white-space:nowrap">${d.icon} ${d.text}</td>
+      <td style="text-align:right;white-space:nowrap">${_dcCount(x)}</td>
+      <td style="text-align:left;white-space:normal">${_dcEsc(x.detail)}${(x.failed || []).length ? ' · failed: ' + _dcEsc(x.failed.slice(0, 8).join(', ')) + (x.failed.length > 8 ? ' +' + (x.failed.length - 8) : '') : ''}</td></tr>`;
+  };
+  const runs = f.runs || [], bad = runs.filter(x => x.status === 'bad');
+  const table = list => `<table class="fin-table" style="width:100%;font-size:16px"><thead><tr><th style="text-align:left">LOAD</th><th style="text-align:left">RESULT</th><th style="text-align:right">LOADED</th><th style="text-align:left">DETAIL</th></tr></thead><tbody>${list.map(runRow).join('')}</tbody></table>`;
+  const all = runs.length ? `<details><summary style="cursor:pointer;font-size:16px">latest ${runs.length} loads${f.runCount > runs.length ? ' of ' + f.runCount : ''}</summary>${table(runs)}</details>` : '<span style="font-size:16px">No loads recorded yet.</span>';
+  const badHtml = !bad.length ? '<span style="font-size:16px">No failures in the latest loads.</span>'
+    : bad.length <= 5 ? table(bad)
+    : table(bad.slice(0, 5)) + `<details><summary style="cursor:pointer;font-size:16px">${bad.length - 5} more failures</summary>${table(bad.slice(5))}</details>`;
+  return `<div style="padding:4px 12px 14px">
+    <div style="font-size:16px">${_dcEsc(f.detail)}</div>
+    <div style="font-size:15px;margin-top:4px">Last success: <b>${_dcEsc(f.lastGood || 'none recorded')}</b> · Last failure: <b>${_dcEsc(f.lastBad ? f.lastBad.at : 'none recorded')}</b> · Records since: ${_dcEsc(f.firstRun || '—')}${f.what ? ' · Counts: ' + _dcEsc(f.what) : ''}</div>
+    ${label('FAILED ITEMS, LATEST LOAD')}${failHtml}
+    ${label('RECENT FAILURES')}${badHtml}
+    ${label('ALL LOADS')}${all}
+  </div>`;
+}
+
+function renderDataCheck(data) {
+  const feeds = data.feeds || [];
+  const rank = {bad: 0, backup: 1, unknown: 2, ok: 3};
+  const sorted = feeds.map((f, i) => ({f, i})).sort((a, b) => (rank[a.f.status] ?? 2) - (rank[b.f.status] ?? 2) || a.i - b.i).map(x => x.f);
+  const n = s => feeds.filter(f => f.status === s).length;
+  const month = feeds.reduce((a, f) => ({ok: a.ok + f.month.ok, loads: a.loads + f.month.loads}), {ok: 0, loads: 0});
+  const card = (title, value, color) => `<div class="summary-card"><div class="label">${title}</div><div class="value" style="color:${color}">${value}</div></div>`;
+  const row = f => `<tr onclick="toggleDataCheck('${f.id}')" style="cursor:pointer">
+      <td style="text-align:left;white-space:nowrap"><span id="dc-arrow-${f.id}">${dataCheckOpen.has(f.id) ? '▾' : '▸'}</span> <b>${_dcEsc(f.label)}</b></td>
+      <td style="text-align:left">${_dcBadge(f.status)}</td>
+      <td style="text-align:left;white-space:nowrap">${_dcEsc(f.at || 'missed')}</td>
+      <td style="text-align:right;white-space:nowrap">${_dcCount(f)}</td>
+      <td style="text-align:right;white-space:nowrap">${(f.failed || []).length ? `<span style="color:var(--down)">${f.failed.length}</span>` : '0'}</td>
+      <td style="text-align:right;white-space:nowrap">${_dcRate(f.week)}</td>
+      <td style="text-align:right;white-space:nowrap">${_dcRate(f.month)}</td>
+      <td style="text-align:left">${_dcStrip(f.strip)}</td></tr>
+    <tr id="dc-${f.id}" style="display:${dataCheckOpen.has(f.id) ? 'table-row' : 'none'}"><td colspan="8" style="text-align:left;background:var(--surface2);white-space:normal">${_dcDetails(f)}</td></tr>`;
+  return `
+  <div class="trade-section">
+    <div class="trade-section-header">
+      <div>
+        <div class="trade-section-title">🩺 DATA CHECK</div>
+        <div class="trade-section-sub">Did each data feed load, and what failed. Judged from the stored data, not from job status. Click a row for details.</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <span id="dataCheckNote" style="font-size:15px">Checked ${_dcEsc(data.checkedAt)}</span>
+        <button class="btn btn-primary" onclick="recheckData(this)">↻ CHECK NOW</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;margin:12px 0">
+      ${card('FAILED', n('bad'), n('bad') ? 'var(--down)' : 'var(--up)')}
+      ${card('ON BACKUP', n('backup'), n('backup') ? 'var(--warn)' : 'var(--up)')}
+      ${card('WORKING', n('ok'), 'var(--up)')}
+      ${card('NO DATA YET', n('unknown'), 'var(--muted)')}
+      ${card('SUCCESS, 30 MARKET DAYS', month.loads ? Math.round(month.ok / month.loads * 100) + '%' : '—', 'var(--text)')}
+      ${card('FAILED LOADS, 30 MARKET DAYS', month.loads - month.ok, month.loads - month.ok ? 'var(--down)' : 'var(--up)')}
+    </div>
+    <div style="overflow-x:auto">
+      <table class="trade-account-table" style="width:100%">
+        <thead><tr><th style="text-align:left">FEED</th><th style="text-align:left">STATUS</th><th style="text-align:left">LAST LOAD</th><th style="text-align:right">LOADED</th><th style="text-align:right">FAILED</th><th style="text-align:right">7 DAYS</th><th style="text-align:right">30 DAYS</th><th style="text-align:left">LAST 30 MARKET DAYS</th></tr></thead>
+        <tbody>${sorted.map(row).join('')}</tbody>
+      </table>
+    </div>
+    <div style="font-size:15px;margin-top:10px">Strip: <span style="color:var(--up)">■</span> worked · <span style="color:var(--warn)">■</span> backup source · <span style="color:var(--down)">■</span> at least one load failed that day · □ no record. Hover a day for details. 7 and 30 days are market days; a backup load counts as success.</div>
+  </div>`;
+}
+  {%- endraw %}
+</script>

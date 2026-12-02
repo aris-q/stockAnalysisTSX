@@ -332,15 +332,33 @@ def _search_news(ticker, cutoff):
     return out
 
 
+# Where each ticker's latest fetch_news() got its articles: "feed", "search"
+# (backup) or "none". run_news_refresh reads it to report feed health.
+NEWS_SOURCE = {}
+NEWS_LAST_ERROR = {"feed": None}
+
+
 def fetch_news(ticker):
+    NEWS_SOURCE[ticker] = "none"
     try:
         stock = yf.Ticker(ticker)
-        news = stock.news
+        # An error must reach the search fallback too: from 2026-11-03 this
+        # feed raised "YAHOO! FINANCE IS CURRENTLY DOWN" for every ticker
+        # (yfinance 1.4.1 calls a news address Yahoo retired), while search
+        # kept working.
+        feed = "empty"
+        try:
+            news = stock.news
+        except Exception as e:
+            news, feed = None, f"failed: {str(e)[:60]}"
+            NEWS_LAST_ERROR["feed"] = str(e)[:100]
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
         if not news:
             try:
                 fallback = _search_news(ticker, cutoff)
-                log.info(f"News fetched: {ticker} | {len(fallback)} articles (last 7 days) [search fallback — Ticker.news empty]")
+                if fallback:
+                    NEWS_SOURCE[ticker] = "search"
+                log.info(f"News fetched: {ticker} | {len(fallback)} articles (last 7 days) [search fallback — Ticker.news {feed}]")
                 return fallback
             except Exception as e:
                 log.warning(f"News search fallback FAIL: {ticker} | {e}")
@@ -366,6 +384,8 @@ def fetch_news(ticker):
                 log.warning(f"News item parse FAIL: {ticker} | {e}")
                 continue
         log.info(f"News fetched: {ticker} | {len(filtered)} articles (last 7 days)")
+        if filtered:
+            NEWS_SOURCE[ticker] = "feed"
         return filtered
     except Exception as e:
         log.error(f"News FAIL: {ticker} | {e}")
@@ -773,65 +793,50 @@ def fetch_macro_data(fred_api_key, newsapi_key=None):
     except Exception:
         pass
 
-    # Headlines — NewsAPI if key provided, else fallback to yfinance market news
-    headlines = []
-    if newsapi_key and newsapi_key not in ("your_newsapi_key_here", "", None):
-        try:
-            r = requests.get(
-                "https://newsapi.org/v2/top-headlines",
-                params={"category": "business", "language": "en", "pageSize": 10, "apiKey": newsapi_key},
-                timeout=10
-            )
-            articles = r.json().get("articles", [])
-            headlines = [
-                {"title": a.get("title",""), "source": a.get("source",{}).get("name",""), "url": a.get("url",""), "publishedAt": a.get("publishedAt","")}
-                for a in articles if a.get("title")
-            ]
-            log.info(f"NewsAPI OK: {len(headlines)} headlines")
-        except Exception as e:
-            log.warning(f"NewsAPI FAIL: {e}")
-
-    # Fallback: pull news from a few major market tickers via yfinance
-    if not headlines:
-        log.info("Headlines: falling back to yfinance news (SPY, QQQ, GLD)")
-        try:
-            from datetime import datetime, timezone, timedelta
-            cutoff = datetime.now(timezone.utc) - timedelta(days=3)
-            seen = set()
-            for sym in ["SPY", "QQQ", "GLD", "TLT"]:
-                try:
-                    stock = yf.Ticker(sym)
-                    for item in (stock.news or []):
-                        content_block = item.get("content", {})
-                        title = content_block.get("title", "")
-                        if not title or title in seen:
+    # Market headlines from Yahoo (SPY, QQQ, GLD, TLT). NewsAPI was dropped on
+    # 2026-12-01: its key had been rejected (401) since at least June, logged
+    # as "NewsAPI OK: 0 headlines". newsapi_key is kept only so callers still match.
+    headlines, headline_error = [], None
+    log.info("Headlines: Yahoo news (SPY, QQQ, GLD, TLT)")
+    try:
+        from datetime import datetime, timezone, timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=3)
+        seen = set()
+        for sym in ["SPY", "QQQ", "GLD", "TLT"]:
+            try:
+                for item in fetch_news(sym):  # feed, else search
+                    title = item["title"]
+                    if not title or title in seen:
+                        continue
+                    pub = item["pubDate"]
+                    try:
+                        pub_dt = datetime.fromisoformat(pub.replace("Z", "+00:00"))
+                        if pub_dt < cutoff:
                             continue
-                        pub = content_block.get("pubDate") or content_block.get("displayTime", "")
-                        try:
-                            pub_dt = datetime.fromisoformat(pub.replace("Z", "+00:00"))
-                            if pub_dt < cutoff:
-                                continue
-                        except Exception:
-                            pass
-                        seen.add(title)
-                        headlines.append({
-                            "title": title,
-                            "source": content_block.get("provider", {}).get("displayName", sym),
-                            "url": content_block.get("canonicalUrl", {}).get("url", ""),
-                            "publishedAt": pub,
-                        })
-                        if len(headlines) >= 12:
-                            break
-                except Exception as e:
-                    log.warning(f"yfinance news FAIL: {sym} | {e}")
-                if len(headlines) >= 12:
-                    break
-            log.info(f"yfinance fallback headlines: {len(headlines)}")
-        except Exception as e:
-            log.warning(f"Headlines fallback FAIL: {e}")
+                    except Exception:
+                        pass
+                    seen.add(title)
+                    headlines.append({
+                        "title": title,
+                        "source": item["provider"] or sym,
+                        "url": item["url"],
+                        "publishedAt": pub,
+                    })
+                    if len(headlines) >= 12:
+                        break
+            except Exception as e:
+                log.warning(f"yfinance news FAIL: {sym} | {e}")
+            if len(headlines) >= 12:
+                break
+        log.info(f"Yahoo headlines: {len(headlines)}")
+    except Exception as e:
+        headline_error = f"{type(e).__name__}: {e}"[:120]
+        log.warning(f"Headlines FAIL: {headline_error}")
 
     log.info("=== Macro fetch complete ===")
-    return {"indicators": indicators, "headlines": headlines}
+    return {"indicators": indicators, "headlines": headlines,
+            "headlineSource": "yahoo" if headlines else None,
+            "headlineError": headline_error or (None if headlines else "Yahoo returned no headlines")}
 
 
 # ── DREAM STOCK SCANNER ───────────────────────────────────────────────────────
