@@ -1,6 +1,8 @@
 from flask import Flask, render_template, request, redirect, jsonify, make_response
 import json, os, logging, threading, time, hashlib, statistics, re
 import feed_health
+import history_archive
+import history_store
 from config import WATCHLIST, OUTPUT_PATH, NEWS_PATH, WATCHLIST_PATH, TRADES_AI_PATH, TRADE_AI_CANDIDATES_PATH, REDDIT_BUZZ_PATH, REDDIT_HISTORY_PATH, REDDIT_STATS_PATH
 try:
     from config import FRED_API_KEY, NEWSAPI_KEY, MACRO_PATH
@@ -3122,6 +3124,32 @@ SCORING_DEFAULTS = {
     }
 }
 
+def _archive_day(date, rows, funds):
+    try:
+        n = history_archive.save_rows(date, rows, funds)
+        log.info(f"[Archive] {date}: {n} rows saved")
+    except Exception as e:
+        log.error(f"[Archive] {date} save FAIL: {e}")
+
+
+def _archive_sync():
+    """After the daily Dream preparation and at startup: copy graded
+    snapshot results and every history-type JSON file into the permanent
+    archive (archive/history.db), then back it up weekly."""
+    try:
+        snaps = load_json(SHADOW_PATH, {"snapshots": []}).get("snapshots", [])
+        n = history_archive.sync(snaps)
+        dest = history_archive.backup_if_due()
+        log.info(f"[Archive] synced {n} rows from {len(snaps)} days" + (f" | backup: {dest}" if dest else ""))
+    except Exception as e:
+        log.error(f"[Archive] sync FAIL: {e}")
+    try:
+        done = history_store.sync()
+        log.info(f"[Archive] history tables synced: {sum(done.values())} rows in {len(done)} tables")
+    except Exception as e:
+        log.error(f"[Archive] history tables FAIL: {e}")
+
+
 def _record_shadow_snapshot(scored, qualified, actual_buys, dream_map, holdings, live_prices, spy_now, rec_version):
     """Shadow validation: snapshot the FULL daily funnel, not just what got
     bought — every dream-scanned ticker gets a row, tagged with how far it
@@ -3180,6 +3208,10 @@ def _record_shadow_snapshot(scored, qualified, actual_buys, dream_map, holdings,
         # retention keeps total size in the same ballpark.
         db["snapshots"] = db["snapshots"][-45:]
         save_json(SHADOW_PATH, db)
+        # Permanent copy (the JSON above only keeps 45 days). Own thread: a
+        # locked or broken archive must never delay or break a trading run.
+        funds = {t: history_archive.fundamentals(c) for t, c in dream_map.items()}
+        threading.Thread(target=_archive_day, args=(today, rows, funds), daemon=True).start()
         outcomes = {}
         for r in rows:
             outcomes[r["outcome"]] = outcomes.get(r["outcome"], 0) + 1
@@ -6020,6 +6052,10 @@ def _check_feeds(save=True):
         results = feed_health.check(".", now, cfg.get("marketHolidays", []), cfg.get("earlyCloseDates", []),
                                     skip=feed_health.TSX_SKIP)
         if save:
+            try:  # alerts and Gemini usage drop old records every day: keep them
+                history_store.sync(only=history_store.LIGHT)
+            except Exception as e:
+                log.error(f"[Archive] Gemini usage sync FAIL: {e}")
             try:
                 feed_health.record(results, now)
             except Exception as e:
@@ -6052,6 +6088,8 @@ def _sched_run_steps(job_name, steps):
     try:
         _sched_run_steps_locked(job_name, steps)
     finally:
+        if job_name == "dreamPreparation":  # once a day, after the close
+            _archive_sync()
         if job_name != "sellCheck":  # every 5 minutes
             _check_feeds()
 
@@ -6291,6 +6329,7 @@ log.info("=== Startup price refresh triggered ===")
 
 def _startup_feed_check():
     time.sleep(60)  # let the startup price refresh finish
+    _archive_sync()
     _check_feeds()
 
 
