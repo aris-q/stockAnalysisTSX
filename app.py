@@ -5958,8 +5958,9 @@ def _reddit_tsx_matches(rows):
 # Rule: every 10 trading days, hold the 6 S&P/TSX Composite stocks with the
 # biggest 6-month (126 trading day) gain, equal weight; sell holdings that
 # left the top 6. No composite, no AI, no market gates. Between rebalances
-# the main account's price stops apply (checked every 5 minutes); a
-# stopped-out slot stays in cash until the next rebalance.
+# the main account's price stops apply (checked every 5 minutes); an
+# empty slot is refilled at the next hourly Recommend slot, like TradeAI
+# (names sold since the last rebalance are skipped until the next one).
 # TSX backtest 2019-07..2026-12 (today's ~220 Composite members, 5 start
 # days, top 6, rebalance every 10 trading days, benchmark XIU.TO 13.9%):
 # 6-month 27.8%/yr (24.3-33.3), random-6 21.2%, worst drop -39%, beat XIU
@@ -6120,6 +6121,64 @@ def run_momentum_sell_check(trigger="manual"):
         log.error(f"Momentum sell-check FAIL: {e}", exc_info=True)
 
 
+def _momentum_buy(cands, holdings, transactions, balance, live, exec_cfg, note=""):
+    """Buy cands (ranking rows, best first) into the empty slots, equal
+    weight from the cash. Mutates holdings/transactions; returns (balance, bought)."""
+    mc = MOMENTUM_CONFIG
+    bench_now = live.get(mc["benchmark"])
+    slots_left = mc["maxSlots"] - len(holdings)
+    bought = []
+    for r in cands:
+        if slots_left <= 0:
+            break
+        ticker = r["ticker"]
+        price_now = live.get(ticker) or r["price"]
+        budget = round(balance / slots_left, 2)
+        price = round(price_now * (1 + _slippage_for(None, exec_cfg)), 4)
+        shares = int(budget // price)
+        slots_left -= 1
+        if shares < 1:
+            log.warning(f"Momentum BUY skip: {ticker} ${price:.2f} above the per-slot budget ${budget:.2f}")
+            continue
+        cost = round(shares * price, 2)
+        balance -= cost
+        holdings[ticker] = {"shares": shares, "purchasePrice": price, "purchasedAt": ts(), "peakPrice": price,
+                            "factors": {"bucket": "Momentum", "gainPct6m": r["gainPct"], "rank": r["rank"]},
+                            "benchAtBuy": bench_now}
+        reason = f"6-month momentum{note}: #{r['rank']} of the TSX Composite, {r['gainPct']:+.1f}% over 126 trading days"
+        transactions.append({"ticker": ticker, "action": "BUY", "shares": shares, "price": price, "amount": cost,
+                             "date": ts(), "balance": round(balance, 2), "reason": reason, "bucket": "Momentum"})
+        bought.append(ticker)
+        log.info(f"Momentum BUY: {ticker} | shares:{shares} price:{price} | {reason}")
+    return balance, bought
+
+
+def _momentum_refill(trades, ranking, last_rebalance_date):
+    """Between rebalances: fill empty slots (after a stop or a manual sell)
+    with the best-ranked names not held, like TradeAI fills slots at each
+    hourly Recommend. Names sold since the last rebalance are skipped, so a
+    stopped-out stock is not bought straight back. Returns tickers bought."""
+    mc = MOMENTUM_CONFIG
+    holdings = trades.get("holdings", {})
+    if len(holdings) >= mc["maxSlots"]:
+        return []
+    transactions = trades.get("transactions", [])
+    since = last_rebalance_date or ""
+    sold_recently = {t["ticker"] for t in transactions
+                     if t.get("action") == "SELL" and (t.get("date") or "")[:10] > since}
+    cands = [r for r in ranking if r["price"] >= mc["minPrice"]
+             and r["ticker"] not in holdings and r["ticker"] not in sold_recently][:mc["maxSlots"]]
+    if not cands:
+        return []
+    exec_cfg = load_scoring_config().get("execution", {})
+    live = fetch_live_prices([r["ticker"] for r in cands] + [mc["benchmark"]])
+    balance, bought = _momentum_buy(cands, holdings, transactions, trades.get("balance", mc["startingBalance"]),
+                                    live, exec_cfg, note=" (refill)")
+    trades.update(balance=round(balance, 2), holdings=holdings, transactions=transactions,
+                  benchAtStart=trades.get("benchAtStart") or live.get(mc["benchmark"]))
+    return bought
+
+
 def run_momentum_cycle(trigger="manual", force=False):
     """Rebalance when due: rebalanceDays trading days since the last one and
     the time is at/after rebalanceAfter (or the day's last Recommend slot if
@@ -6131,11 +6190,14 @@ def run_momentum_cycle(trigger="manual", force=False):
     now_et = datetime.now(TZ)
     trades = load_momentum_trades()
     last = trades.get("lastRebalanceDate")
+    rebalance_time = True
     if not force:
+        # Earlier hourly slots only refill empty slots, like TradeAI does.
         hhmm = now_et.strftime("%H:%M")
         last_slot = max(load_scheduler_config().get("recommendTimes") or ["15:00"])
-        if hhmm < min(mc["rebalanceAfter"], last_slot):
-            return   # earlier hourly slots: nothing to do
+        rebalance_time = hhmm >= min(mc["rebalanceAfter"], last_slot)
+        if not rebalance_time and len(trades.get("holdings", {})) >= mc["maxSlots"]:
+            return   # earlier hourly slot, all slots full: nothing to do
     fetch_status = {"running": True, "message": "Momentum: ranking TSX Composite by 6-month gain...", "operation": "momentum_cycle"}
     log.info(f"=== Momentum Cycle Started [{trigger}{', forced' if force else ''}] ===")
     try:
@@ -6144,10 +6206,14 @@ def run_momentum_cycle(trigger="manual", force=False):
             raise RuntimeError("no ranking (member list or price download failed — see log)")
         days_since = None if not last else sum(1 for d in bar_dates if d > last)
         trades.update(lastRanking=ranking[:20], lastRankingAt=ts(), tradingDaysSinceRebalance=days_since)
-        due = force or last is None or (days_since is not None and days_since >= mc["rebalanceDays"])
+        due = force or last is None or (rebalance_time and days_since is not None and days_since >= mc["rebalanceDays"])
         if not due:
+            filled = _momentum_refill(trades, ranking, last)
             save_momentum_trades(trades)
-            msg = f"Momentum: not due ({days_since} of {mc['rebalanceDays']} trading days since {last})"
+            if filled:
+                _sync_watchlist_from_holdings(_get_holding_tickers())
+            msg = (f"Momentum: refilled {len(filled)} empty slot(s) {filled}; " if filled else "Momentum: ") + \
+                  f"rebalance not due ({days_since} of {mc['rebalanceDays']} trading days since {last})"
             fetch_status = {"running": False, "message": msg, "operation": None}
             log.info(f"=== {msg} ===")
             return
@@ -6178,29 +6244,8 @@ def run_momentum_cycle(trigger="manual", force=False):
             del holdings[ticker]
             sold.append(ticker)
 
-        slots_left = mc["maxSlots"] - len(holdings)
-        for r in [r for r in top if r["ticker"] not in holdings]:
-            if slots_left <= 0:
-                break
-            ticker = r["ticker"]
-            price_now = live.get(ticker) or r["price"]
-            budget = round(balance / slots_left, 2)
-            price = round(price_now * (1 + _slippage_for(None, exec_cfg)), 4)
-            shares = int(budget // price)
-            slots_left -= 1
-            if shares < 1:
-                log.warning(f"Momentum BUY skip: {ticker} ${price:.2f} above the per-slot budget ${budget:.2f}")
-                continue
-            cost = round(shares * price, 2)
-            balance -= cost
-            holdings[ticker] = {"shares": shares, "purchasePrice": price, "purchasedAt": ts(), "peakPrice": price,
-                                "factors": {"bucket": "Momentum", "gainPct6m": r["gainPct"], "rank": r["rank"]},
-                                "benchAtBuy": bench_now}
-            reason = f"6-month momentum: #{r['rank']} of the TSX Composite, {r['gainPct']:+.1f}% over 126 trading days"
-            transactions.append({"ticker": ticker, "action": "BUY", "shares": shares, "price": price, "amount": cost,
-                                 "date": ts(), "balance": round(balance, 2), "reason": reason, "bucket": "Momentum"})
-            bought.append(ticker)
-            log.info(f"Momentum BUY: {ticker} | shares:{shares} price:{price} | {reason}")
+        balance, bought = _momentum_buy([r for r in top if r["ticker"] not in holdings], holdings, transactions,
+                                        balance, live, exec_cfg)
 
         trades.update(balance=round(balance, 2), holdings=holdings, transactions=transactions,
                       benchAtStart=trades.get("benchAtStart") or bench_now,

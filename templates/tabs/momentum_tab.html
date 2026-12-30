@@ -227,7 +227,7 @@ function renderMomentum(data) {
       <td style="font-weight:700">${r.ticker}</td>
       <td style="text-align:right;color:${_momColor(r.gainPct)};font-weight:700">${_momPct(r.gainPct, 1)}</td>
       <td style="text-align:right">${_momMoney(r.price)}</td>
-      <td>${held.has(r.ticker) ? '<span style="color:var(--accent)">HELD</span>' : (r.rank <= slots ? '<span style="color:var(--muted)">top ' + slots + ' — bought at next rebalance</span>' : '')}</td>
+      <td>${held.has(r.ticker) ? '<span style="color:var(--accent)">HELD</span>' : (r.rank <= slots ? '<span style="color:var(--muted)">top ' + slots + ' — bought at next rebalance or refill</span>' : '')}</td>
     </tr>`).join('');
   const rankBody = ranking.length
     ? `${tableOpen}<thead><tr>${th('#', 1)}${th('TICKER')}${th('6-MONTH GAIN', 1)}${th('PRICE', 1)}${th('')}</tr></thead><tbody>${rankRows}</tbody></table></div>
@@ -259,7 +259,7 @@ function renderMomentum(data) {
       <div style="font-size:16px;color:var(--muted);margin-top:2px;max-width:900px">
         Paper test: every ${every} trading days, holds the ${slots} TSX Composite stocks with the biggest gain over the last ${cfg.lookbackDays ?? 126} trading days (about 6 months),
         equal weight. No AI, no score, no market gates — it keeps buying when the main account is paused.
-        Between rebalances the main account's stops apply; a stopped-out slot waits in cash for the next rebalance.
+        Between rebalances the main account's stops apply; an empty slot (after a stop or a manual sell) is refilled at the next hourly buy slot, like TradeAI; a stock sold since the last rebalance is not bought back until the next one.
         TSX backtest 2019–2026: 27.8%/yr vs XIU 13.9% (6 random TSX stocks 21.2%), worst drop −39% — but today's index members only, so hindsight inflates it.
         The US app's momentum account uses 2 weeks; 2 weeks did worse than random picks on TSX.
         Review only — it never affects the main account.
