@@ -1,0 +1,286 @@
+<script>
+  {%- raw %}
+// ── MOMENTUM ACCOUNT (TSX) ───────────────────────────────────────────────
+// Isolated paper account (2026-12-30), ported from the stock-analysis
+// momentum account with a 6-month window (the US one uses 2 weeks). Every
+// 10 trading days it holds the 6 TSX Composite stocks with the biggest
+// 6-month gain; between rebalances the main account's price stops apply.
+// No AI, no composite, no market gates. Self-contained: its own sell
+// button and transaction list (the main account's helpers are main-only).
+let momentumLoaded = false;
+let momentumRefreshTimer = null;
+let momentumRefreshInFlight = false;
+
+function _momMoney(v) {
+  return v == null ? '—' : '$' + Number(v).toLocaleString('en-CA', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+}
+function _momPct(v, digits) {
+  return v == null ? '—' : (v >= 0 ? '+' : '') + Number(v).toFixed(digits ?? 2) + '%';
+}
+function _momEsc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+async function momentumSell(ticker) {
+  if (!confirm(`Sell ${ticker} from the momentum account now at a fresh quote?`)) return;
+  try {
+    const d = await fetch('/tradeai/momentum/sell', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ticker}),
+    }).then(r => r.json());
+    if (d.error) { alert('Sell did not complete: ' + d.error); return; }
+    alert(`${ticker} sold: ${d.transaction.shares} shares @ $${Number(d.transaction.price).toFixed(4)}.`);
+    await loadMomentum(true);
+    console.log('[Momentum] manual sell | ' + ticker);
+  } catch (e) { alert('Sell did not complete: ' + e.message); }
+}
+function _momColor(v) {
+  return v > 0 ? 'var(--up)' : (v < 0 ? 'var(--down)' : 'var(--muted)');
+}
+
+async function loadMomentum(force) {
+  if (momentumLoaded && !force) return;
+  const el = document.getElementById('momentumContent');
+  if (!el) return;
+  if (!momentumLoaded) el.innerHTML = '<div class="loading">Loading the momentum account...</div>';
+  try {
+    const data = await fetch('/tradeai/momentum?t=' + Date.now(), {cache: 'no-store'}).then(r => r.json());
+    el.innerHTML = renderMomentum(data);
+    momentumLoaded = true;
+    startMomentumRefresh();
+    console.log('[Momentum] loaded | balance:' + data.balance + ' holdings:' + (data.holdings || []).length + ' ranked:' + (data.lastRanking || []).length);
+  } catch (e) {
+    el.innerHTML = '<span style="color:var(--down)">Failed to load the momentum account.</span>';
+    console.error('[Momentum] load FAIL:', e);
+  }
+}
+
+function startMomentumRefresh() {
+  if (momentumRefreshTimer) return;
+  momentumRefreshTimer = setInterval(async () => {
+    const panel = document.getElementById('tab-momentum');
+    if (!panel || !panel.classList.contains('active') || momentumRefreshInFlight) return;
+    const status = await fetch('/status').then(r => r.json()).catch(() => ({running: true}));
+    if (status.running) return;
+    momentumRefreshInFlight = true;
+    try { await loadMomentum(true); }
+    finally { momentumRefreshInFlight = false; }
+  }, 60000);
+}
+
+async function runMomentumRebalance(btn) {
+  if (btn.disabled) return;
+  if (!confirm('Rebalance now? This sells holdings outside the current top 6 and buys the new ones. The next scheduled rebalance then counts 10 trading days from today.')) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ RANKING...';
+  try {
+    const res = await fetch('/tradeai/momentum/run', {method: 'POST'});
+    if (!res.ok) {
+      const err = await res.json();
+      alert('Could not start: ' + (err.error || 'unknown error'));
+      btn.disabled = false;
+      btn.textContent = orig;
+      return;
+    }
+    const poll = setInterval(async () => {
+      const s = await fetch('/status').then(r => r.json()).catch(() => ({running: true}));
+      if (!s.running) {
+        clearInterval(poll);
+        btn.disabled = false;
+        btn.textContent = orig;
+        await loadMomentum(true);
+        console.log('[Momentum] rebalance complete | ' + (s.message || ''));
+      }
+    }, 2000);
+  } catch (e) {
+    console.error('[Momentum] rebalance FAIL:', e);
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function resetMomentum(btn, defaultBalance) {
+  if (!confirm('Reset the momentum account? This clears all positions and transaction history.')) return;
+  const input = prompt('Starting balance for the reset account:', defaultBalance);
+  if (input === null) return;
+  const balance = parseFloat(input);
+  if (!Number.isFinite(balance) || balance <= 0) {
+    alert('Enter a valid positive number.');
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const r = await fetch('/tradeai/momentum/reset', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({balance}),
+    }).then(res => res.json());
+    if (r.error) { alert('Reset did not complete: ' + r.error); return; }
+    await loadMomentum(true);
+    console.log('[Momentum] reset to balance:' + balance);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function _momSection(id, emoji, title, sub, bodyHtml, open) {
+  return `<div class="trade-section">
+    <div class="trade-section-header" onclick="toggleTradeSection('${id}Body','${id}Arrow')" style="cursor:pointer;user-select:none">
+      <div>
+        <div class="trade-section-title">${emoji} ${title}</div>
+        <div class="trade-section-sub">${sub}</div>
+      </div>
+      <span id="${id}Arrow" style="color:var(--muted);font-size:17px">${open ? '▾ collapse' : '▸ expand'}</span>
+    </div>
+    <div id="${id}Body" style="display:${open ? 'block' : 'none'}">${bodyHtml}</div>
+  </div>`;
+}
+
+function renderMomentum(data) {
+  const holdings = data.holdings || [];
+  const transactions = data.transactions || [];
+  const cfg = data.config || {};
+  const st = data.stats || {};
+  const balance = data.balance ?? 0;
+  const esc = _momEsc;
+  const slots = cfg.maxSlots ?? 6;
+  const th = (label, right) => `<th style="padding:7px 10px;text-align:${right ? 'right' : 'left'}">${label}</th>`;
+  const tableOpen = `<div style="overflow-x:auto"><table class="trade-account-table" style="background:var(--surface);border:1px solid var(--border);border-radius:8px">`;
+
+  // ── Account summary ───────────────────────────────────────────────────
+  const returnPct = st.accountReturnPct;
+  const bmName = 'TSX (' + (cfg.benchmark || 'XIU.TO') + ')';
+  const vsSpy = (returnPct != null && st.benchReturnPct != null) ? returnPct - st.benchReturnPct : null;
+  let statsHtml = '';
+  if (typeof _insightStatCell === 'function') {
+    statsHtml = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:8px;margin-bottom:16px">
+      ${_insightStatCell('ACCOUNT VALUE', _momMoney(st.accountValue ?? balance))}
+      ${_insightStatCell('RETURN', returnPct != null ? _momPct(returnPct) : null, _momColor(returnPct))}
+      ${_insightStatCell(bmName + ' SAME PERIOD', st.benchReturnPct != null ? _momPct(st.benchReturnPct) : null, _momColor(st.benchReturnPct))}
+      ${_insightStatCell('VS ' + bmName, vsSpy != null ? _momPct(vsSpy) : null, _momColor(vsSpy))}
+      ${_insightStatCell('CASH', _momMoney(st.cashBalance ?? balance))}
+      ${_insightStatCell('POSITIONS', holdings.length + ' / ' + slots)}
+    </div>`;
+  }
+
+  // ── Rebalance schedule ────────────────────────────────────────────────
+  const days = data.tradingDaysSinceRebalance;
+  const every = cfg.rebalanceDays ?? 10;
+  let schedule;
+  if (!data.lastRebalanceDate) {
+    schedule = `First rebalance: the next scheduled run at/after ${cfg.rebalanceAfter || '15:00'} ET on a trading day (or press ▶ REBALANCE NOW).`;
+  } else {
+    const left = days != null ? Math.max(0, every - days) : null;
+    schedule = `Last rebalance ${esc(data.lastRebalanceAt || data.lastRebalanceDate)} · `
+      + (left == null ? 'trading days since: not counted yet' : (left === 0 ? `due at the next ${cfg.rebalanceAfter || '15:00'} ET run` : `${days} of ${every} trading days done — next in ${left} trading day(s), at ${cfg.rebalanceAfter || '15:00'} ET`));
+    const lr = data.lastRebalance;
+    if (lr) schedule += ` · last time: sold ${(lr.sold || []).join(', ') || 'none'}; bought ${(lr.bought || []).join(', ') || 'none'}; kept ${(lr.kept || []).join(', ') || 'none'}`;
+  }
+
+  // ── Holdings ──────────────────────────────────────────────────────────
+  const rankNow = {};
+  (data.lastRanking || []).forEach(r => { rankNow[r.ticker] = r; });
+  const holdingRows = holdings.length ? holdings.map(h => {
+    const f = h.factors || {};
+    const tickerSafe = h.ticker.replace(/'/g, "\\'");
+    const now = rankNow[h.ticker];
+    return `<tr>
+      <td style="font-weight:700;font-family:'Syne',sans-serif">${h.ticker}</td>
+      <td style="text-align:right">${h.shares ?? '—'}</td>
+      <td style="text-align:right">${_momMoney(h.purchasePrice)}</td>
+      <td style="text-align:right">${_momMoney(h.currentPrice)}</td>
+      <td style="text-align:right;color:${_momColor(h.dayChangePct)}">${_momPct(h.dayChangePct)}</td>
+      <td style="text-align:right;font-weight:700;color:${_momColor(h.gainLoss)}">${_momMoney(h.gainLoss)}</td>
+      <td style="text-align:right;font-weight:700;color:${_momColor(h.gainLossPct)}">${_momPct(h.gainLossPct)}</td>
+      <td style="text-align:right;color:${_momColor(h.vsBenchPct)}">${_momPct(h.vsBenchPct)}</td>
+      <td style="text-align:right">${f.rank != null ? '#' + f.rank + ' · ' + _momPct(f.gainPct6m, 1) : '—'}</td>
+      <td style="text-align:right">${now ? '#' + now.rank : 'outside top 20'}</td>
+      <td style="color:var(--muted)">${h.purchasedAt ? h.purchasedAt.slice(0, 16) : '—'}</td>
+      <td style="white-space:nowrap">
+        <button onclick="momentumSell('${tickerSafe}')" title="Sell this holding now" style="font-size:15px;padding:2px 7px;background:transparent;border:1px solid var(--down);border-radius:4px;color:var(--down);cursor:pointer">SELL</button>
+      </td>
+    </tr>`;
+  }).join('') : `<tr><td colspan="12" style="padding:16px;text-align:center;color:var(--muted)">No open positions yet. The first buys happen at the first rebalance (or press ▶ REBALANCE NOW).</td></tr>`;
+  const holdingsHtml = `${tableOpen}<thead><tr>
+      ${th('TICKER')}${th('SHARES', 1)}${th('PAID', 1)}${th('NOW', 1)}${th('TODAY', 1)}${th('GAIN/LOSS', 1)}${th('%', 1)}${th('VS TSX', 1)}
+      ${th('RANK AT BUY', 1)}${th('RANK NOW', 1)}${th('BOUGHT')}${th('')}
+    </tr></thead><tbody>${holdingRows}</tbody></table></div>`;
+
+  // ── All transactions ──────────────────────────────────────────────────
+  const txnRows = [...transactions].reverse().map(t => `<tr>
+      <td style="color:var(--muted)">${esc(t.date || '—')}</td>
+      <td style="color:${t.action === 'BUY' ? 'var(--up)' : 'var(--down)'};font-weight:700">${t.action}</td>
+      <td style="font-weight:700">${t.ticker}</td>
+      <td style="text-align:right">${t.shares}</td>
+      <td style="text-align:right">${_momMoney(t.price)}</td>
+      <td style="text-align:right">${_momMoney(t.amount)}</td>
+      <td style="text-align:right;color:${_momColor(t.gainLoss)}">${t.action === 'SELL' ? _momMoney(t.gainLoss) : ''}</td>
+      <td style="color:var(--muted)">${esc(t.reason || '')}</td>
+    </tr>`).join('');
+  const txnBody = transactions.length
+    ? `${tableOpen}<thead><tr>${th('DATE')}${th('ACTION')}${th('TICKER')}${th('SHARES', 1)}${th('PRICE', 1)}${th('AMOUNT', 1)}${th('GAIN/LOSS', 1)}${th('REASON')}</tr></thead><tbody>${txnRows}</tbody></table></div>`
+    : `<div style="color:var(--muted);padding:12px 0">No transactions yet.</div>`;
+
+  // ── Latest ranking ────────────────────────────────────────────────────
+  const held = new Set(holdings.map(h => h.ticker));
+  const ranking = data.lastRanking || [];
+  const rankRows = ranking.map(r => `<tr${r.rank <= slots ? ' style="background:rgba(52,211,153,0.06)"' : ''}>
+      <td style="text-align:right;color:var(--muted)">${r.rank}</td>
+      <td style="font-weight:700">${r.ticker}</td>
+      <td style="text-align:right;color:${_momColor(r.gainPct)};font-weight:700">${_momPct(r.gainPct, 1)}</td>
+      <td style="text-align:right">${_momMoney(r.price)}</td>
+      <td>${held.has(r.ticker) ? '<span style="color:var(--accent)">HELD</span>' : (r.rank <= slots ? '<span style="color:var(--muted)">top ' + slots + ' — bought at next rebalance</span>' : '')}</td>
+    </tr>`).join('');
+  const rankBody = ranking.length
+    ? `${tableOpen}<thead><tr>${th('#', 1)}${th('TICKER')}${th('6-MONTH GAIN', 1)}${th('PRICE', 1)}${th('')}</tr></thead><tbody>${rankRows}</tbody></table></div>
+       <div style="font-size:15px;color:var(--muted);margin-top:8px">TSX Composite members ranked by gain over the last ${cfg.lookbackDays ?? 126} trading days (about 6 months). Ranked ${esc(data.lastRankingAt || '')}; refreshed at each ${cfg.rebalanceAfter || '15:00'} ET run.</div>`
+    : `<div style="color:var(--muted);padding:12px 0">No ranking yet — it is computed at the first ${cfg.rebalanceAfter || '15:00'} ET run.</div>`;
+
+  // ── Closed trades ─────────────────────────────────────────────────────
+  const o = st.overall;
+  let closedHtml = `<div style="color:var(--muted);font-size:16px;padding:8px 0 16px">No closed trades yet — stats fill in once positions sell (stops or rebalances).</div>`;
+  if (o && typeof _insightStatCell === 'function') {
+    closedHtml = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:8px;margin-bottom:16px">
+        ${_insightStatCell('TRADES', o.n)}
+        ${_insightStatCell('WIN RATE', o.winRate != null ? o.winRate + '%' : null)}
+        ${_insightStatCell('AVG WIN', o.avgWinPct != null ? '+' + o.avgWinPct + '%' : null, 'var(--up)')}
+        ${_insightStatCell('AVG LOSS', o.avgLossPct != null ? o.avgLossPct + '%' : null, 'var(--down)')}
+        ${_insightStatCell('EXPECT/TRADE', o.expectancyPct != null ? _momPct(o.expectancyPct) : null, _momColor(o.expectancyPct))}
+        ${_insightStatCell('PROFIT FACTOR', o.profitFactor)}
+      </div>`;
+  }
+
+  const activityHtml = typeof renderRecentActivity === 'function'
+    ? renderRecentActivity(transactions)
+    : '<div style="color:var(--muted);padding:16px">No trades yet.</div>';
+
+  return `
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:10px">
+    <div>
+      <div style="font-family:'Syne',sans-serif;font-weight:800;font-size:18px">⚡ 6-MONTH MOMENTUM ACCOUNT</div>
+      <div style="font-size:16px;color:var(--muted);margin-top:2px;max-width:900px">
+        Paper test: every ${every} trading days, holds the ${slots} TSX Composite stocks with the biggest gain over the last ${cfg.lookbackDays ?? 126} trading days (about 6 months),
+        equal weight. No AI, no score, no market gates — it keeps buying when the main account is paused.
+        Between rebalances the main account's stops apply; a stopped-out slot waits in cash for the next rebalance.
+        TSX backtest 2019–2026: 27.8%/yr vs XIU 13.9% (6 random TSX stocks 21.2%), worst drop −39% — but today's index members only, so hindsight inflates it.
+        The US app's momentum account uses 2 weeks; 2 weeks did worse than random picks on TSX.
+        Review only — it never affects the main account.
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="runMomentumRebalance(this)">▶ REBALANCE NOW</button>
+      <button class="btn" onclick="loadMomentum(true)">↻ REFRESH</button>
+      <button class="btn" style="color:var(--down);border-color:var(--down)" onclick="resetMomentum(this, ${cfg.startingBalance ?? 5000})">RESET</button>
+    </div>
+  </div>
+
+  ${statsHtml}
+  <div style="font-size:15px;color:var(--muted);margin-bottom:12px">${schedule}</div>
+
+  ${_momSection('momHoldings', '💼', 'HOLDINGS', 'Open positions, with their momentum rank when bought and now', holdingsHtml, true)}
+  ${_momSection('momRanking', '🏁', 'LATEST RANKING — TOP 20', 'Biggest 6-month gains in the TSX Composite; the top ' + slots + ' are what the account holds after a rebalance', rankBody, false)}
+  ${_momSection('momClosed', '📊', 'CLOSED TRADES', 'Win rate and results vs the market', closedHtml, true)}
+  ${_momSection('momActivity', '📜', 'RECENT ACTIVITY', 'Latest buys and sells, most recent first', activityHtml, false)}
+  ${_momSection('momTxns', '🧾', 'ALL TRANSACTIONS', transactions.length + ' buys and sells, newest first', txnBody, transactions.length <= 15)}
+  `;
+}
+  {%- endraw %}
+</script>

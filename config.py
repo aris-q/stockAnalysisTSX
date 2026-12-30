@@ -72,6 +72,9 @@ TRADE_AI_CANDIDATES_PATH = "output/trade_ai_candidates.json"
 REDDIT_BUZZ_PATH = "output/reddit_buzz.json"         # latest pull
 REDDIT_HISTORY_PATH = "output/reddit_history.json"   # one snapshot per day (with that day's rising list)
 REDDIT_STATS_PATH = "output/reddit_stats.json"       # forward returns of each day's rising names vs SPY
+# Momentum paper account (2026-12-30): top 6 TSX Composite by 6-month gain
+TRADES_MOMENTUM_PATH = "output/trades_ai_momentum.json"
+OUTCOMES_MOMENTUM_PATH = "output/trade_outcomes_momentum.json"
 OLLAMA_URL   = "http://localhost:11434"
 # OLLAMA_MODEL = "gemma2:9b"
 OLLAMA_MODEL = "phi3:mini"
